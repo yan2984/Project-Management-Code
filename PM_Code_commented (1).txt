@@ -1,0 +1,765 @@
+/*
+  ============================================================
+  ESP32 Fertilizer Tank Monitor - EXTENSIVELY COMMENTED VERSION
+  ============================================================
+  
+  OVERVIEW - What this system does:
+  This code monitors a fertilizer tank for agricultural use. It:
+  1. Measures how full the tank is (water level %)
+  2. Measures fertilizer concentration (EC in mS/cm)
+  3. Shows readings on a physical LCD screen
+  4. Uploads data to ThingSpeak cloud every 15 seconds
+  5. Sends email alerts when something is wrong
+  6. Sends a status report email every 30 minutes
+  
+  HARDWARE COMPONENTS:
+  - ESP32 microcontroller (the brain)
+  - HC-SR04 ultrasonic sensor (measures distance to water surface)
+  - TDS/EC sensor (measures fertilizer concentration)
+  - 16x2 I2C LCD display (shows current readings)
+  - WiFi connection (uploads data and sends emails)
+  
+  IMPORTANT HARDWARE NOTES:
+  - HC-SR04 ECHO pin outputs 5V, but ESP32 needs 3.3V max
+    → Use voltage divider (two resistors) to reduce voltage
+  - TDS sensor is on GPIO4 which uses ADC2
+    → ADC2 doesn't work when WiFi is ON
+    → We turn WiFi OFF temporarily to read the sensor
+*/
+
+// ==================== LIBRARY INCLUDES ====================
+// These are pre-written code libraries that add functionality
+
+#include <WiFi.h>              // Lets ESP32 connect to WiFi networks
+#include <HTTPClient.h>        // Lets ESP32 make HTTP requests (for ThingSpeak)
+#include <Wire.h>              // I2C communication protocol (for LCD)
+#include <LiquidCrystal_I2C.h> // Controls I2C LCD displays
+#include "esp_wifi.h"          // Low-level WiFi control (start/stop radio)
+#include <ESP_Mail_Client.h>   // Sends emails using Gmail SMTP server
+
+// ==================== USER CONFIGURATION ====================
+// These are YOUR personal settings - you must change these!
+
+// WiFi Settings - Replace with your WiFi name and password
+#define STA_SSID     "xxxxx"              // Your WiFi network name (SSID)
+#define STA_PASS     "xxxxx"              // Your WiFi password
+
+// ThingSpeak Settings - Get this from thingspeak.com after creating account
+#define TS_WRITE_KEY "STQWZNKU4AXO444N"   // Your ThingSpeak Write API Key
+
+// Gmail SMTP Settings - For sending email alerts
+// IMPORTANT: Use Gmail "App Password", NOT your regular password
+// Generate at: https://myaccount.google.com/apppasswords
+#define AUTHOR_EMAIL    "mSurg30@gmail.com"        // Email that sends alerts
+#define AUTHOR_PASSWORD "xxxxx"                     // Gmail App Password (16 chars)
+#define RECIPIENT_EMAIL "yubinwong30@gmail.com"    // Email that receives alerts
+
+// Gmail Server Settings - Standard Gmail SMTP configuration
+#define SMTP_HOST "smtp.gmail.com"  // Gmail's SMTP server address
+#define SMTP_PORT 465               // Port 465 = SSL encrypted connection
+
+// ==================== TIMING SETTINGS ====================
+// These control how often different actions happen
+// We use millis() timing (non-blocking) instead of delay()
+
+// How often to upload data to ThingSpeak cloud
+const unsigned long UPLOAD_PERIOD_MS = 15000;  // 15 seconds = 15,000 milliseconds
+
+// How often to refresh the LCD display
+const unsigned long LCD_PERIOD_MS = 3000;      // 3 seconds = 3,000 milliseconds
+
+// How often to send periodic status report email
+// Calculation: 30 minutes × 60 seconds × 1000 milliseconds
+// UL = unsigned long (prevents overflow for large numbers)
+const unsigned long REPORT_PERIOD_MS = 30UL * 60UL * 1000UL;  // 30 minutes = 1,800,000 ms
+
+// ==================== ALERT THRESHOLDS ====================
+// These define when to send warning emails
+
+const float LEVEL_LOW_PCT = 10.0f;  // Send alert if water level drops below 10%
+const float EC_MIN = 1.2f;          // Minimum safe EC (fertilizer too weak if below)
+const float EC_MAX = 1.8f;          // Maximum safe EC (fertilizer too strong if above)
+
+// Anti-spam: Don't send the same alert too frequently
+// Wait 5 minutes before sending same alert again
+const unsigned long ALERT_COOLDOWN_MS = 5UL * 60UL * 1000UL;  // 5 minutes
+
+// ==================== PIN DEFINITIONS ====================
+// GPIO pins connected to sensors
+
+// Ultrasonic sensor pins (HC-SR04)
+const int PIN_TRIG = 25;  // GPIO25 → Trigger pin (sends ultrasonic pulse)
+const int PIN_ECHO = 26;  // GPIO26 → Echo pin (receives reflected pulse)
+                          // Note: Use voltage divider. Echo outputs 5V but ESP32 needs 3.3V max
+
+// TDS/EC sensor pin
+const int TDS_PIN = 4;    // GPIO4 → Analog signal from TDS sensor
+                          // This is ADC2_CH0 (cannot read while WiFi is ON)
+
+// ==================== LCD DISPLAY SETUP ====================
+// Configure the I2C LCD screen
+
+#define LCD_ADDR 0x27  // I2C address of LCD 
+
+// Create LCD object: address, columns, rows
+// This is a 16-column × 2-row display
+LiquidCrystal_I2C lcd(LCD_ADDR, 16, 2);
+
+// ==================== TANK PHYSICAL MEASUREMENTS ====================
+// These measurements are specific to tank setup
+
+// Maximum height of water in the tank (from bottom to max fill line)
+const float TANK_HEIGHT_CM = 16.7f;  // 16.7 cm of usable water height
+
+// Distance from ultrasonic sensor to the bottom of the tank
+// Sensor is mounted at the top, measures DOWN to water surface
+const float SENSOR_TO_BOTTOM_CM = 18.0f;  // 18 cm from sensor to tank bottom
+
+// ==================== ULTRASONIC SENSOR CONSTANTS ====================
+// Physics constants for distance calculation
+
+// Speed of sound in air at room temperature
+// Sound travels 0.343 millimeters per microsecond
+const float SOUND_SPEED_MM_PER_US = 0.343f;
+
+// Conversion factor: 1 centimeter = 10 millimeters = 0.1 cm/mm
+const float CM_PER_MM = 0.1f;
+
+/* ===================== TDS / EC SETTINGS =====================
+   A TDS (Total Dissolved Solids) meter primarily measures Electrical Conductivity (EC) and then converts that EC reading into an estimated TDS value (like ppm) using a conversion factor.
+   VREF = ESP32 analog reference voltage
+   TDS_FACTOR = calibration multiplier	// Calibration factor from DFRobot Gravity TDS sensor datasheet
+   Based on this formula:
+   EC (µS/cm) = TDS (ppm) / Conversion Factor (K)
+   then, conversion factor is 0.5 (Website)
+   we get EC in µS/cm by dividing TDS with 0.5 (equals to *2),
+   then we get EC in ms/cm by dividing 1000
+   so we get a divide by 500 at the end.
+   EC_DIVISOR: EC(mS/cm) approx = TDS(ppm)/500
+*/
+const float VREF = 3.3f;
+const float TDS_FACTOR = 0.5f;
+const float EC_DIVISOR = 500.0f;
+
+// ==================== STATE VARIABLES ====================
+// These variables track timing and store sensor readings
+
+// Timestamps (in milliseconds) of when we last did each action
+unsigned long lastUpload = 0;      // Last ThingSpeak upload time
+unsigned long lastLCD = 0;         // Last LCD update time
+unsigned long lastReport = 0;      // Last periodic email report time
+
+// Timestamps of last alert emails sent (for cooldown prevention)
+unsigned long lastAlertLevel = 0;  // Last "low water level" alert
+unsigned long lastAlertEC = 0;     // Last "EC out of range" alert
+
+// Store the most recent sensor readings (so LCD can display them)
+float last_tds_ppm = 0;   // Last TDS reading in parts per million
+float last_ec_mScm = 0;   // Last EC reading in milliSiemens per cm
+
+// Email session object (handles SMTP connection to Gmail)
+SMTPSession smtp;
+
+// ============================================================
+// HELPER FUNCTION: Print full line to LCD
+// ============================================================
+// Purpose: Display exactly 16 characters on one LCD row
+// Why: Clears any leftover characters from previous text
+// Parameters:
+//   - row: Which row to print on (0 = top, 1 = bottom)
+//   - s: The string to display
+void lcdPrintLine(uint8_t row, const String& s) {
+  String t = s;  // Make a copy of the string
+  
+  // Pad with spaces to make exactly 16 characters
+  // This overwrites any old text that was longer
+  while (t.length() < 16) {
+    t += ' ';  // Add spaces to the end
+  }
+  
+  // Move cursor to the start of the specified row
+  lcd.setCursor(0, row);
+  
+  // Print exactly 16 characters (truncate if longer)
+  lcd.print(t.substring(0, 16));
+}
+
+// ============================================================
+// HELPER FUNCTION: Connect to WiFi
+// ============================================================
+// Purpose: Establish WiFi connection to your router
+// Returns: true if connected successfully, false if failed
+// Parameters:
+//   - timeoutMs: Maximum time to wait for connection (default 20 seconds)
+bool wifiConnect(unsigned long timeoutMs = 20000) {
+  // Set ESP32 to Station mode (connects to existing WiFi network)
+  WiFi.mode(WIFI_STA);
+  
+  // Start connecting using SSID and password defined at top of code
+  WiFi.begin(STA_SSID, STA_PASS);
+  
+  // Record when we started trying to connect
+  unsigned long t0 = millis();
+  
+  // Keep trying until connected OR timeout reached
+  while (WiFi.status() != WL_CONNECTED && millis() - t0 < timeoutMs) {
+    delay(300);  // Wait 300ms before checking again
+  }
+  
+  // Return true if connected, false if timed out
+  return (WiFi.status() == WL_CONNECTED);
+}
+
+// ============================================================
+// WORKAROUND FUNCTION: Turn WiFi radio OFF
+// ============================================================
+// Purpose: Disable WiFi so we can read ADC2 (GPIO4)
+// Why: ESP32 hardware limitation - ADC2 doesn't work when WiFi is active
+void wifiRadioOff() {
+  esp_wifi_stop();       // Stop the WiFi radio hardware
+  WiFi.mode(WIFI_OFF);   // Set WiFi mode to OFF
+  delay(50);             // Wait 50ms for hardware to stabilize
+}
+
+// ============================================================
+// WORKAROUND FUNCTION: Turn WiFi radio back ON
+// ============================================================
+// Purpose: Re-enable WiFi after reading ADC2 sensor
+void wifiRadioOnAndReconnect() {
+  WiFi.mode(WIFI_STA);        // Set back to Station mode
+  esp_wifi_start();           // Start the WiFi radio hardware
+  WiFi.begin(STA_SSID, STA_PASS);  // Reconnect to network
+  
+  // Wait up to 8 seconds for reconnection
+  unsigned long t0 = millis();
+  while (WiFi.status() != WL_CONNECTED && millis() - t0 < 8000) {
+    delay(200);  // Check every 200ms
+  }
+}
+
+// ============================================================
+// SENSOR FUNCTION: Read ultrasonic distance (averaged)
+// ============================================================
+// Purpose: Measure distance from sensor to water surface
+// Returns: Distance in centimeters (headspace above water)
+// How it works:
+//   1. Send ultrasonic pulse (sound wave)
+//   2. Measure time for echo to return
+//   3. Calculate distance using: distance = (time × speed_of_sound) / 2
+//   4. Take 5 readings and average them (reduces noise)
+float readHeadspaceCM_Avg5() {
+  const uint8_t samples = 5;  // Take 5 measurements
+  float sum = 0.0f;           // Sum of all measurements
+  
+  // Loop 5 times to get 5 distance readings
+  for (uint8_t i = 0; i < samples; i++) {
+    
+    // --- TRIGGER PULSE ---
+    // Send a 10 microsecond pulse to trigger ultrasonic burst
+    digitalWrite(PIN_TRIG, LOW);   // Ensure trigger is low
+    delayMicroseconds(2);          // Wait 2µs (stabilize)
+    digitalWrite(PIN_TRIG, HIGH);  // Send HIGH pulse
+    delayMicroseconds(10);         // Keep HIGH for 10µs (sends ultrasonic burst)
+    digitalWrite(PIN_TRIG, LOW);   // End pulse
+    
+    // --- MEASURE ECHO ---
+    // pulseIn() measures how long ECHO pin stays HIGH
+    // Timeout = 35ms (max distance ~6 meters)
+    unsigned long dur = pulseIn(PIN_ECHO, HIGH, 35000UL);
+    
+    // If timeout (no echo received), retry this sample
+    if (dur == 0) {
+      i--;        // Don't count this sample
+      continue;   // Skip to next iteration
+    }
+    
+    // --- CALCULATE DISTANCE ---
+    // Formula: distance = (time × speed_of_sound) / 2
+    // Divide by 2 because sound travels TO object and BACK (round trip)
+    float mm = (dur * SOUND_SPEED_MM_PER_US) * 0.5f;  // Result in millimeters
+    float cm = mm * CM_PER_MM;                        // Convert to centimeters
+    
+    sum += cm;  // Add to running total
+    
+    delay(20);  // Wait 20ms before next reading (prevents echo interference)
+  }
+  
+  // Return average of all 5 readings
+  return sum / float(samples);
+}
+
+// ============================================================
+// SENSOR FUNCTION: Read TDS/EC sensor (averaged)
+// ============================================================
+// Purpose: Measure electrical conductivity of fertilizer solution
+// Returns: TDS value in ppm (parts per million)
+// How it works:
+//   1. Read analog voltage from sensor (0-3.3V)
+//   2. Convert voltage to conductivity using calibration polynomial
+//   3. Apply correction factor (× 0.5)
+//   4. Average 5 readings to reduce noise
+// 
+// IMPORTANT: This function reads GPIO4 (ADC2) which requires WiFi to be OFF!
+float readTDS_ppm_Avg5_GPIO4_ADC2() {
+  
+  // --- CONFIGURE ADC ---
+  // Set ADC resolution to 12-bit (0-4095 range for best precision)
+  analogReadResolution(12);
+  
+  // --- ATTENUATION EXPLAINED ---
+  // Set attenuation to 11dB (allows reading 0-3.3V range)
+  //
+  // PROBLEM: ESP32's ADC core can only measure 0V to ~1.1V internally
+  // BUT: TDS sensor outputs 0V to ~2.3V (typical range, can spike higher)
+  //
+  // SOLUTION: Attenuation = built-in voltage divider
+  // ADC_11db divides input voltage by ~3.6 BEFORE measuring
+  // This brings voltages down to the measurable 0-1.1V range
+  //
+  // Example flow with 2.0V input:
+  //   1. TDS sensor outputs 2.0V
+  //   2. ESP32 attenuator divides: 2.0V ÷ 3.6 = 0.56V
+  //   3. ADC core measures 0.56V (safe! within 0-1.1V limit)
+  //   4. ESP32 automatically scales reading back to show 2.0V
+  //
+  // Attenuation options comparison:
+  //   ADC_0db   → 0-1.1V range (too narrow! would saturate at medium EC)
+  //   ADC_2_5db → 0-1.5V range (still too narrow)
+  //   ADC_6db   → 0-2.2V range (would work! matches typical sensor output)
+  //   ADC_11db  → 0-3.3V range (safer! provides headroom for spikes/variations)
+  //
+  // Why ADC_11db instead of ADC_6db?
+  // - Provides safety margin for voltage spikes
+  // - Standard practice for ESP32 (matches 3.3V logic level)
+  // - Precision difference negligible for fertilizer monitoring
+  // - Future-proof if sensor or circuit changes
+  //
+  // Without proper attenuation: readings above 1.1V would all show as max (4095)
+  // With ADC_11db: can accurately measure 0-3.3V range (covers all TDS values)
+
+  analogSetPinAttenuation(TDS_PIN, ADC_11db);
+  
+  const uint8_t samples = 5;  // Take 5 measurements
+  float sum = 0.0f;           // Sum of all TDS readings
+  
+  // Loop 5 times to get 5 TDS readings
+  for (uint8_t i = 0; i < samples; i++) {
+    
+    // --- READ ADC ---
+    // Read raw ADC value (0 to 4095 for 12-bit)
+    int raw = analogRead(TDS_PIN);
+    
+    // --- CONVERT TO VOLTAGE ---
+    // Formula: voltage = (raw_value / max_value) × reference_voltage
+    // (2048 / 4095) × 3.3V = 1.65V (middle of range)
+    float voltage = (raw / 4095.0f) * VREF;
+    
+    // --- APPLY CALIBRATION POLYNOMIAL ---
+    // This cubic polynomial was calibrated by DFRobot in lab testing
+    // It converts sensor voltage back to conductivity measurement
+    // The polynomial accounts for the non-linear sensor response
+    //
+    // Formula breakdown:
+    //   133.42 × V³  = Cubic term (dominates at high concentrations)
+    //   -255.86 × V² = Quadratic term (corrects mid-range non-linearity)
+    //   +857.39 × V  = Linear term (main contributor at low concentrations)
+    //
+    // Result is in "conductivity units" (similar to µS/cm)
+    float tds = (133.42f * voltage * voltage * voltage    // V³ term
+               - 255.86f * voltage * voltage              // V² term
+               + 857.39f * voltage) * TDS_FACTOR;         // V term, then × 0.5
+    
+    // Ensure no negative values (can happen due to noise at very low readings)
+    if (tds < 0) tds = 0;
+    
+    sum += tds;  // Add to running total
+    
+    delay(10);   // Wait 10ms between readings
+  }
+  
+  // Return average of all 5 readings
+  return sum / float(samples);
+}
+
+// ============================================================
+// CONVERSION FUNCTION: TDS to EC
+// ============================================================
+// Purpose: Convert TDS (ppm) to EC (mS/cm) for agricultural use
+// Formula: EC (mS/cm) = TDS (ppm) / 500
+// This is the standard agricultural approximation
+float tdsToEC_mS_cm(float tds_ppm) {
+  float ec = tds_ppm / EC_DIVISOR;  // Divide by 500
+  if (ec < 0) ec = 0;               // Ensure non-negative
+  return ec;
+}
+
+// ============================================================
+// UPDATE FUNCTION: Read TDS sensor with WiFi workaround
+// ============================================================
+// Purpose: Safely read TDS sensor that uses ADC2 (GPIO4)
+// Process:
+//   1. Turn WiFi OFF (ADC2 requirement)
+//   2. Read TDS sensor
+//   3. Turn WiFi back ON
+//   4. Store results in global variables
+void updateTDS_and_EC() {
+  // Step 1: Disable WiFi radio so ADC2 can work
+  wifiRadioOff();
+  
+  // Step 2: Read TDS sensor (now safe with WiFi off)
+  float tds = readTDS_ppm_Avg5_GPIO4_ADC2();
+  
+  // Step 3: Re-enable WiFi radio and reconnect
+  wifiRadioOnAndReconnect();
+  
+  // Step 4: Store readings in global variables
+  last_tds_ppm = tds;                    // Store TDS value
+  last_ec_mScm = tdsToEC_mS_cm(tds);    // Convert and store EC value
+}
+
+// ============================================================
+// UPLOAD FUNCTION: Send data to ThingSpeak cloud
+// ============================================================
+// Purpose: Upload sensor readings to ThingSpeak for remote monitoring
+// Parameters:
+//   - level_pct: Water level percentage (0-100%)
+//   - ec_mS_cm: EC value in milliSiemens per centimeter
+// 
+// ThingSpeak: Free IoT platform for data logging and visualization
+// You can view graphs of your data at thingspeak.com
+void uploadToThingSpeak(float level_pct, float ec_mS_cm) {
+  
+  // --- CHECK CONDITIONS ---
+  // Only upload if WiFi is connected
+  if (WiFi.status() != WL_CONNECTED) return;
+  
+  // Only upload if enough time has passed (avoid rate limiting)
+  // ThingSpeak free tier: max 1 update every 15 seconds
+  if (millis() - lastUpload < UPLOAD_PERIOD_MS) return;
+  
+  // --- BUILD URL ---
+  // ThingSpeak uses HTTP GET request with parameters in URL
+  // Format: http://api.thingspeak.com/update?api_key=YOUR_KEY&field1=VALUE1&field2=VALUE2
+  String url = String("http://api.thingspeak.com/update?api_key=") + TS_WRITE_KEY +
+               "&field1=" + String(level_pct, 1) +     // Field 1 = Level (1 decimal)
+               "&field2=" + String(ec_mS_cm, 2);       // Field 2 = EC (2 decimals)
+  
+  // --- SEND REQUEST ---
+  HTTPClient http;           // Create HTTP client object
+  http.begin(url);          // Connect to URL
+  int code = http.GET();    // Send GET request, get response code
+  String body = http.getString();  // Get response body (entry number or "0" if failed)
+  http.end();               // Close connection
+  
+  // --- CHECK SUCCESS ---
+  // Success criteria:
+  //   - HTTP 200 (OK status)
+  //   - Response is not empty
+  //   - Response is not "0" (ThingSpeak returns "0" on error)
+  if (code == 200 && body.length() && body != "0") {
+    lastUpload = millis();  // Update timestamp (only on success!)
+  }
+  // If failed, don't update lastUpload - will retry on next loop
+}
+
+// ============================================================
+// EMAIL FUNCTION: Send email via Gmail SMTP
+// ============================================================
+// Purpose: Send alert or report email using Gmail
+// Parameters:
+//   - subject: Email subject line
+//   - body: Email message content
+// Returns: true if email sent successfully, false if failed
+bool sendEmail(const String& subject, const String& body) {
+  
+  // Check WiFi connection (required for email)
+  if (WiFi.status() != WL_CONNECTED) return false;
+  
+  // --- CONFIGURE SMTP SESSION ---
+  // Session_Config holds all the email server settings
+  Session_Config config;
+  config.server.host_name = SMTP_HOST;        // smtp.gmail.com
+  config.server.port = SMTP_PORT;             // 465 (SSL)
+  config.login.email = AUTHOR_EMAIL;          // Your Gmail address
+  config.login.password = AUTHOR_PASSWORD;    // Your Gmail App Password
+  config.login.user_domain = "";              // Not needed for Gmail
+  
+  // --- CREATE EMAIL MESSAGE ---
+  SMTP_Message message;
+  
+  // Sender information (appears in "From" field)
+  message.sender.name = "Fertilizer Tank";
+  message.sender.email = AUTHOR_EMAIL;
+  
+  // Email subject
+  message.subject = subject;
+  
+  // Recipient (appears in "To" field)
+  message.addRecipient("Owner", RECIPIENT_EMAIL);
+  
+  // Email body (plain text)
+  message.text.content = body.c_str();              // Convert String to C-string
+  message.text.charSet = "utf-8";                   // Use UTF-8 encoding
+  message.text.transfer_encoding = Content_Transfer_Encoding::enc_7bit;
+  
+  // --- SEND EMAIL ---
+  // Connect to Gmail SMTP server
+  if (!smtp.connect(&config)) return false;
+  
+  // Send the email
+  bool ok = MailClient.sendMail(&smtp, &message);
+  
+  // Close SMTP connection
+  smtp.closeSession();
+  
+  return ok;  // Return success/failure status
+}
+
+// ============================================================
+// ALERT FUNCTION: Handle email alerts and reports
+// ============================================================
+// Purpose: Monitor readings and send emails when needed
+// Sends 3 types of emails:
+//   1. Low water level alert (< 10%)
+//   2. EC out of range alert (< 1.2 or > 1.8 mS/cm)
+//   3. Periodic status report (every 30 minutes)
+// 
+// Cooldown system prevents spam (won't send same alert within 5 minutes)
+void handleEmailAlerts(float level_pct, float ec_mS_cm) {
+  unsigned long now = millis();  // Current time in milliseconds
+  
+  // ========== ALERT TYPE 1: LOW WATER LEVEL ==========
+  // Trigger condition: Level below 10%
+  // Cooldown: 5 minutes between alerts
+  if (level_pct < LEVEL_LOW_PCT && (now - lastAlertLevel) >= ALERT_COOLDOWN_MS) {
+    
+    // Build email content
+    String subj = "ALERT: Water Level LOW";
+    String body = "Water Level = " + String(level_pct, 1) + " %\n"
+                + "EC = " + String(ec_mS_cm, 2) + " mS/cm\n";
+    
+    // Try to send email
+    if (sendEmail(subj, body)) {
+      lastAlertLevel = now;  // Update cooldown timer (only if sent successfully)
+    }
+  }
+  
+  // ========== ALERT TYPE 2: EC OUT OF RANGE ==========
+  // Trigger condition: EC < 1.2 mS/cm (too weak) OR EC > 1.8 mS/cm (too strong)
+  // Cooldown: 5 minutes between alerts
+  if ((ec_mS_cm < EC_MIN || ec_mS_cm > EC_MAX) && (now - lastAlertEC) >= ALERT_COOLDOWN_MS) {
+    
+    // Build email content with target range information
+    String subj = "ALERT: EC Out of Range";
+    String body = "Water Level = " + String(level_pct, 1) + " %\n"
+                + "EC = " + String(ec_mS_cm, 2) + " mS/cm\n"
+                + "Target EC range: 1.20 - 1.80 mS/cm\n";
+    
+    // Try to send email
+    if (sendEmail(subj, body)) {
+      lastAlertEC = now;  // Update cooldown timer
+    }
+  }
+  
+  // ========== REPORT TYPE 3: 30-MINUTE PERIODIC REPORT ==========
+  // Trigger condition: 30 minutes have passed since last report
+  // This sends regardless of readings (always know system is working)
+  if ((now - lastReport) >= REPORT_PERIOD_MS) {
+    
+    // Build email content
+    String subj = "30-min Report: Level & EC";
+    String body = "Water Level = " + String(level_pct, 1) + " %\n"
+                + "EC = " + String(ec_mS_cm, 2) + " mS/cm\n";
+    
+    // Try to send email
+    if (sendEmail(subj, body)) {
+      lastReport = now;  // Update report timer
+    }
+  }
+}
+
+// ============================================================
+// SETUP FUNCTION: Runs once at power-on
+// ============================================================
+// Purpose: Initialize all hardware and connections
+void setup() {
+  
+  // --- START SERIAL MONITOR ---
+  // Serial communication at 115200 baud rate
+  // Used for debugging - view output in Arduino IDE Serial Monitor
+  Serial.begin(115200);
+  
+  // --- CONFIGURE ULTRASONIC PINS ---
+  pinMode(PIN_TRIG, OUTPUT);  // Trigger pin sends pulse OUT
+  pinMode(PIN_ECHO, INPUT);   // Echo pin receives pulse IN
+  
+  // --- INITIALIZE I2C LCD ---
+  // Start I2C communication on default ESP32 pins:
+  //   SDA (data) = GPIO 21
+  //   SCL (clock) = GPIO 22
+  Wire.begin(21, 22);
+  
+  lcd.init();         // Initialize LCD hardware
+  lcd.backlight();    // Turn on LCD backlight (makes it visible)
+  
+  // --- SHOW BOOT MESSAGE ---
+  lcdPrintLine(0, "Tank Monitor");    // Top line
+  lcdPrintLine(1, "Booting...");      // Bottom line
+  
+  // --- CONNECT TO WIFI ---
+  // Try to connect (with 20 second timeout)
+  wifiConnect();
+  delay(600);  // Wait a bit after connection
+  
+  // --- INITIALIZE TIMERS ---
+  // Set all timers to current time (millis() returns ms since boot)
+  lastLCD = millis();      // LCD refresh timer
+  lastUpload = millis();   // ThingSpeak upload timer
+  lastReport = millis();   // Email report timer
+  
+  // Setup complete! Main loop() will now start running
+}
+
+// ============================================================
+// MAIN LOOP: Runs forever (continuously)
+// ============================================================
+// Purpose: Read sensors, update display, upload data, send alerts
+// This function repeats endlessly after setup() completes
+void loop() {
+  
+  // ========== TIMING CONTROL ==========
+  // We only do the main work every 3 seconds (LCD_PERIOD_MS)
+  // This reduces LCD flickering and unnecessary processing
+  // Check: Has 3 seconds passed since last LCD update?
+  if (millis() - lastLCD < LCD_PERIOD_MS) {
+    delay(10);  // Wait a bit (prevents busy-looping at 100% CPU)
+    return;     // Exit loop early, try again next time
+  }
+  
+  // 3 seconds have passed! Update the timer and continue
+  lastLCD = millis();
+  
+  // ========== STEP 1: MEASURE WATER LEVEL ==========
+  
+  // Read ultrasonic sensor (average of 5 readings)
+  // This gives us the "headspace" = distance from sensor to water surface
+  float headspace_cm = readHeadspaceCM_Avg5();
+  
+  // Calculate actual water height in tank
+  // Logic: 
+  //   - Sensor is mounted at top, pointing down
+  //   - SENSOR_TO_BOTTOM_CM = total distance from sensor to tank bottom
+  //   - headspace_cm = distance from sensor to water surface
+  //   - Therefore: water height = total distance - headspace distance
+  float waterHeight = SENSOR_TO_BOTTOM_CM - headspace_cm;
+  
+  // Clamp water height to valid range (0 to max tank height)
+  // Prevents impossible readings due to sensor errors
+  if (waterHeight < 0) waterHeight = 0;                   // Can't be negative
+  if (waterHeight > TANK_HEIGHT_CM) waterHeight = TANK_HEIGHT_CM;  // Can't exceed max
+  
+  // Convert water height to percentage (0-100%)
+  // Formula: percentage = (current / maximum) × 100
+  float level_pct = (waterHeight / TANK_HEIGHT_CM) * 100.0f;
+  
+  // Clamp percentage to 0-100% range (safety check)
+  if (level_pct < 0) level_pct = 0;
+  if (level_pct > 100) level_pct = 100;
+  
+  // ========== STEP 2: MEASURE EC (only when upload is due) ==========
+  // We only read TDS/EC sensor when it's time to upload
+  // Why? Because reading requires turning WiFi OFF and back ON
+  // This reduces WiFi disconnections
+  
+  // Check: Is it time to upload to ThingSpeak?
+  if (millis() - lastUpload >= UPLOAD_PERIOD_MS) {
+    updateTDS_and_EC();  // Turn WiFi OFF → Read sensor → Turn WiFi ON
+  }
+  
+  // ========== STEP 3: UPDATE LCD DISPLAY ==========
+  
+  // Create first line: "Lvl: 87.3 %"
+  // Using char array instead of String for efficiency (less memory fragmentation)
+  char line1[17];  // Buffer for 16 chars + null terminator (17 total)
+  
+  // snprintf = "safe print formatted" (prevents buffer overflow)
+  // Format string breakdown:
+  //   "Lvl:"    → Fixed text "Lvl:"
+  //   %6.1f     → Float number with 6 total chars width, 1 decimal place
+  //   " %%"     → Space + percent sign (double %% to escape the % character)
+  // Example output: "Lvl:  87.3 %" (note the spacing for alignment)
+  snprintf(line1, sizeof(line1), "Lvl:%6.1f %%", level_pct);
+  
+  // Create second line: "EC: 1.58mS/cm"
+  // Using String class for easier concatenation
+  // String(value, decimals) converts float to String with specified decimal places
+  String line2 = "EC: " + String(last_ec_mScm, 2) + "mS/cm";
+  // Example output: "EC: 1.58mS/cm"
+  
+  // Display both lines on LCD
+  // lcdPrintLine() automatically pads to 16 chars (clears old text)
+  lcdPrintLine(0, String(line1));  // Top row (row 0)
+  lcdPrintLine(1, line2);          // Bottom row (row 1)
+  
+  // ========== STEP 4: SERIAL MONITOR DEBUG OUTPUT ==========
+  // Print detailed readings to Serial Monitor (115200 baud)
+  // Useful for debugging and monitoring without needing to look at LCD
+  // 
+  // Serial.printf() = formatted print (like C's printf)
+  // Format specifiers:
+  //   %.2f  → Float with 2 decimal places
+  //   %.1f  → Float with 1 decimal place
+  //   %.0f  → Float with 0 decimals (whole number)
+  //   \n    → Newline character
+  //
+  // Output example:
+  // "Headspace=5.32 cm | Height=12.68 cm | Level=75.9 % | TDS=879 ppm | EC=1.76 mS/cm"
+  Serial.printf("Headspace=%.2f cm | Height=%.2f cm | Level=%.1f %% | TDS=%.0f ppm | EC=%.2f mS/cm\n",
+                headspace_cm, waterHeight, level_pct, last_tds_ppm, last_ec_mScm);
+  
+  // ========== STEP 5: UPLOAD TO THINGSPEAK CLOUD ==========
+  // Check if it's time to upload (every 15 seconds)
+  if (millis() - lastUpload >= UPLOAD_PERIOD_MS) {
+    
+    // Before uploading, make sure WiFi is still connected
+    // (WiFi can drop due to router issues, interference, etc.)
+    if (WiFi.status() != WL_CONNECTED) {
+      wifiConnect(8000);  // Try to reconnect (8 second timeout)
+    }
+    
+    // Upload level% and EC to ThingSpeak cloud
+    // This function handles:
+    //   - Building HTTP GET request URL
+    //   - Sending request to ThingSpeak API
+    //   - Updating lastUpload timestamp on success
+    // ThingSpeak rate limit: max 1 update per 15 seconds (free tier)
+    uploadToThingSpeak(level_pct, last_ec_mScm);
+  }
+  
+  // ========== STEP 6: EMAIL ALERTS & PERIODIC REPORT ==========
+  // This runs EVERY loop cycle (every 3 seconds)
+  // The function internally checks if alerts/reports are due
+  
+  // Ensure WiFi is connected before attempting to send email
+  // (Email requires active internet connection)
+  if (WiFi.status() != WL_CONNECTED) {
+    wifiConnect(8000);  // Try to reconnect (8 second timeout)
+  }
+  
+  // Check for alert conditions and send emails if needed:
+  //   1. Low water alert (< 10%) - sends once per 5 minutes
+  //   2. EC out of range alert (< 1.2 or > 1.8 mS/cm) - sends once per 5 minutes
+  //   3. Periodic status report - sends every 30 minutes regardless of values
+  // 
+  // The function has built-in cooldown timers to prevent email spam
+  handleEmailAlerts(level_pct, last_ec_mScm);
+  
+  // ========== END OF LOOP ==========
+  // Loop will restart immediately and check timing conditions again
+  // Next "main actions" will run after 3 more seconds (LCD_PERIOD_MS)
+  // This creates a continuous monitoring cycle:
+  //   Every 3 seconds:  Update LCD + check sensors
+  //   Every 15 seconds: Upload to ThingSpeak
+  //   Every 30 minutes: Send status report email
+  //   As needed:        Send alert emails (with 5-min cooldown)
+}
